@@ -9,7 +9,9 @@
 
 use crate::{
     gcp_launch_session::{FreshLaunchSessions, LiveLaunchView, SessionError, MAX_SESSIONS},
-    launch_policy::{evaluate_kbs_policy, KbsPolicyFacts},
+    launch_policy::{
+        evaluate_kbs_policy_detailed, KbsEvaluationError, KbsPolicyError, KbsPolicyFacts,
+    },
 };
 use execution_proof_contract::{
     gcp_policy_receipt::{
@@ -129,6 +131,8 @@ pub enum ResourceError {
     Capacity,
     Rejected,
     PolicyDenied,
+    PolicyUnavailable,
+    PolicyEvaluationFailed,
     PolicyMismatch,
     Internal,
 }
@@ -144,6 +148,8 @@ impl fmt::Display for ResourceError {
             Self::Conflict => "launch resource transcript conflict",
             Self::Capacity => "launch resource capacity exhausted",
             Self::Rejected => "launch resource request rejected",
+            Self::PolicyUnavailable => "launch resource policy unavailable",
+            Self::PolicyEvaluationFailed => "launch resource policy evaluation failed",
             Self::PolicyDenied => "launch resource policy did not allow the request",
             Self::PolicyMismatch => "launch resource policy differs from configured policy",
             Self::Internal => "launch resource state unavailable",
@@ -476,14 +482,18 @@ impl LaunchResourceService {
         };
         let data = policy_data(&started.request.request)?;
         let input = policy_input(&started.view)?;
-        let facts = evaluate_kbs_policy(
+        let facts = evaluate_kbs_policy_detailed(
             &self.inner.config.engine,
             &self.inner.config.policy_id,
             &data,
             &input,
         )
         .await
-        .map_err(|_| ResourceError::PolicyDenied)?;
+        .map_err(|error| match error {
+            KbsEvaluationError::Unavailable => ResourceError::PolicyUnavailable,
+            KbsEvaluationError::Policy(KbsPolicyError::Denied) => ResourceError::PolicyDenied,
+            _ => ResourceError::PolicyEvaluationFailed,
+        })?;
         let capture = facts.capture();
         if capture.policy_commitment().sha384() != self.inner.config.policy_sha384
             || capture.actual_policy_id() != self.inner.config.policy_id
@@ -497,8 +507,15 @@ impl LaunchResourceService {
         // No completed or failed request can be evaluated for a second time.
         // Bound immutable snapshots retained by this service, independently
         // of entry/tombstone capacity. Reserve the full signed-object bound.
-        let retained_bytes = snapshot_bytes(started.view.appraisal().policy().capture())?
-            .checked_add(snapshot_bytes(facts.capture())?)
+        let retained_bytes = started
+            .view
+            .appraisal()
+            .policy_snapshot_bytes()
+            .checked_add(
+                capture
+                    .bounded_snapshot_bytes()
+                    .map_err(|_| ResourceError::Capacity)?,
+            )
             .and_then(|n| n.checked_add(MAX_WIRE_BYTES))
             .ok_or(ResourceError::Capacity)?;
         let mut entries = self.inner.lock()?;
@@ -702,26 +719,6 @@ impl Drop for DecisionGuard {
             }
         }
     }
-}
-
-fn snapshot_bytes(capture: &CapturedEvaluation) -> Result<usize, ResourceError> {
-    let mut total = 0usize;
-    for bytes in [
-        Some(capture.policy_bytes()),
-        Some(capture.input_bytes()),
-        capture.data_bytes(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if bytes.len() > 4 << 20 {
-            return Err(ResourceError::Capacity);
-        }
-        total = total
-            .checked_add(bytes.len())
-            .ok_or(ResourceError::Capacity)?;
-    }
-    Ok(total)
 }
 
 fn commitments(capture: &CapturedEvaluation) -> PolicyCommitments {

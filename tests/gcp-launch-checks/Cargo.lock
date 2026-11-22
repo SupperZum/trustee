@@ -1269,6 +1269,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "gcp-launch-integration-tests"
+version = "0.1.0"
+dependencies = [
+ "actix-web",
+ "anyhow",
+ "async-trait",
+ "base64",
+ "execution-proof-client",
+ "execution-proof-contract",
+ "execution-proof-verifier",
+ "hex",
+ "kbs-types",
+ "key-value-storage",
+ "libc",
+ "onb17-jwe-source-checks",
+ "onb17-trustee-policy-capture-checks",
+ "openssl",
+ "prometheus",
+ "regex",
+ "regorus",
+ "ring",
+ "rsa",
+ "rstest",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "verifier",
+ "zeroize",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2163,38 +2197,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7"
 dependencies = [
  "asn1-rs",
-]
-
-[[package]]
-name = "gcp-launch-integration-tests"
-version = "0.1.0"
-dependencies = [
- "actix-web",
- "anyhow",
- "async-trait",
- "base64",
- "execution-proof-client",
- "execution-proof-contract",
- "execution-proof-verifier",
- "hex",
- "kbs-types",
- "key-value-storage",
- "onb17-jwe-source-checks",
- "onb17-trustee-policy-capture-checks",
- "openssl",
- "prometheus",
- "regex",
- "regorus",
- "ring",
- "rsa",
- "rstest",
- "serde",
- "serde_json",
- "serde_json_canonicalizer",
- "sha2 0.10.9",
- "tokio",
- "verifier",
- "zeroize",
 ]
 
 [[package]]

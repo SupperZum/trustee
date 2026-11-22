@@ -342,10 +342,19 @@ async fn captured_policy_contains_actual_bound_b_runtime_and_claims() {
 
 #[tokio::test]
 async fn denied_unknown_wrong_policy_and_bad_reference_never_appraise() {
-    for policy in [
-        "package policy\nlaunch_accepted := false\n",
-        "package policy\nother := true\n",
-        "package policy\nlaunch_accepted := \"true\"\n",
+    for (policy, cause) in [
+        (
+            "package policy\nlaunch_accepted := false\n",
+            GcpLaunchEvidenceError::PolicyDenied,
+        ),
+        (
+            "package policy\nother := true\n",
+            GcpLaunchEvidenceError::PolicyEvaluationFailed,
+        ),
+        (
+            "package policy\nlaunch_accepted := \"true\"\n",
+            GcpLaunchEvidenceError::PolicyEvaluationFailed,
+        ),
     ] {
         let e = expected(policy);
         let raw = wire(&e);
@@ -354,7 +363,7 @@ async fn denied_unknown_wrong_policy_and_bad_reference_never_appraise() {
             appraise_verified(evidence, &engine(policy).await, "launch_cpu", None)
                 .await
                 .err(),
-            Some(GcpLaunchEvidenceError::PolicyDenied)
+            Some(cause)
         );
     }
     let e = expected(AFFIRM);

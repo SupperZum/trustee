@@ -15,7 +15,7 @@
 use super::rego::Regorus;
 use crate::{EvaluationResult, PolicyEngine};
 use sha2::{Digest, Sha384};
-use std::{collections::HashSet, fmt};
+use std::{collections::HashSet, fmt, io};
 
 pub const MAX_CAPTURE_OBJECT_BYTES: usize = 1024 * 1024;
 pub const MAX_CAPTURE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
@@ -81,6 +81,23 @@ impl CapturedEvaluation {
         &self.result
     }
 
+    /// Size of the four captured payloads for callers that bound retention.
+    /// Measure the complete evaluation result as compact JSON without allocating
+    /// a second copy. This does not measure evaluator working memory.
+    pub fn bounded_snapshot_bytes(&self) -> Result<usize, CaptureError> {
+        let mut counter = OutputBytes(0);
+        serde_json::to_writer(&mut counter, &self.result)
+            .map_err(|_| CaptureError::BoundsExceeded)?;
+        let size = self.policy_bytes.len()
+            + self.input_bytes.len()
+            + self.data_bytes().map_or(0, <[u8]>::len)
+            + counter.0;
+        if size > MAX_CAPTURE_TOTAL_BYTES {
+            return Err(CaptureError::BoundsExceeded);
+        }
+        Ok(size)
+    }
+
     pub fn policy_commitment(&self) -> &ByteCommitment {
         &self.policy_commitment
     }
@@ -91,6 +108,22 @@ impl CapturedEvaluation {
 
     pub fn data_commitment(&self) -> Option<&ByteCommitment> {
         self.data_commitment.as_ref()
+    }
+}
+
+struct OutputBytes(usize);
+
+impl io::Write for OutputBytes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_CAPTURE_OBJECT_BYTES - self.0 {
+            return Err(io::Error::other("capture result exceeds byte limit"));
+        }
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -273,6 +306,32 @@ mod tests {
             replacement: replacement.map(|v| v.as_bytes().to_vec()),
         });
         (PolicyEngine::new(storage.clone()), storage)
+    }
+
+    #[tokio::test]
+    async fn snapshot_budget_includes_the_entire_serialized_result() {
+        let (engine, _) = engine(None);
+        let policy = "package policy\nallow := input.value";
+        engine.set_policy("p", policy, true).await.unwrap();
+        let eval = async |padding: usize| {
+            let input = format!(r#"{{"value":"{}"}}"#, "x".repeat(padding));
+            engine
+                .evaluate_rego_captured(Some("{}"), &input, "p", vec![RULE])
+                .await
+                .unwrap()
+        };
+        let overhead = serde_json::to_vec(eval(0).await.result()).unwrap().len();
+        let exact = eval(MAX_CAPTURE_OBJECT_BYTES - overhead).await;
+        assert_eq!(
+            exact.bounded_snapshot_bytes(),
+            Ok(policy.len() + exact.input_bytes().len() + 2 + MAX_CAPTURE_OBJECT_BYTES)
+        );
+        assert_eq!(
+            eval(MAX_CAPTURE_OBJECT_BYTES + 1 - overhead)
+                .await
+                .bounded_snapshot_bytes(),
+            Err(CaptureError::BoundsExceeded)
+        );
     }
 
     #[tokio::test]

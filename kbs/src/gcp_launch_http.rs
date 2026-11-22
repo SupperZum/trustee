@@ -20,7 +20,7 @@ use execution_proof_contract::MAX_WIRE_BYTES;
 use key_value_storage::StorageProvider;
 use policy_engine::{rego::Regorus, PolicyEngine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::{fmt, sync::Arc};
+use std::{fmt, io::Write, sync::Arc};
 
 pub const LAUNCH_HTTP_PREFIX: &str = "/kbs/launch/gcp/v2";
 pub const MAX_BEGIN_BODY_BYTES: usize = 64 * 1024;
@@ -89,33 +89,9 @@ pub use execution_proof_client::gcp::{
     GcpResourceDecisionRequestV2 as ResourceDecisionRequest,
 };
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum CaptureState {
-    Pending,
-    Captured,
-    Historical,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CaptureCommitments {
-    pub grant_digest: String,
-    pub evidence_sha384: String,
-    pub policy_sha384: String,
-    pub input_sha384: String,
-    pub reference_data_sha384: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CaptureResponse {
-    pub version: u16,
-    pub purpose: String,
-    pub boot_binding_sha384: String,
-    pub outcome: CaptureState,
-    pub commitments: Option<CaptureCommitments>,
-}
+pub use execution_proof_client::gcp::{
+    CaptureCommitments, CaptureState, GcpCaptureResponseV2 as CaptureResponse,
+};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -223,6 +199,10 @@ impl ResponseError for HttpError {
 impl From<SessionError> for HttpError {
     fn from(error: SessionError) -> Self {
         match error {
+            SessionError::Appraisal(cause) => {
+                let _ = writeln!(std::io::stderr().lock(), "GCP capture rejected: {cause}");
+                Self::Denied
+            }
             SessionError::TooLarge => Self::TooLarge,
             SessionError::NotFound => Self::NotFound,
             SessionError::Conflict => Self::Conflict,
@@ -251,8 +231,16 @@ impl From<ResourceError> for HttpError {
             ResourceError::Conflict => Self::Conflict,
             ResourceError::InvalidPossession
             | ResourceError::Rejected
-            | ResourceError::PolicyDenied
             | ResourceError::PolicyMismatch => Self::Denied,
+            ResourceError::PolicyDenied
+            | ResourceError::PolicyUnavailable
+            | ResourceError::PolicyEvaluationFailed => {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "GCP resource decision rejected: {error}"
+                );
+                Self::Denied
+            }
             ResourceError::InvalidConfig | ResourceError::Capacity | ResourceError::Internal => {
                 Self::Unavailable
             }
@@ -534,4 +522,38 @@ async fn resource_decision(
         signed_aggregate_b64: bytes.map(|bytes| STANDARD.encode(bytes.as_ref())),
         historical,
     }))
+}
+
+#[cfg(test)]
+mod policy_errors {
+    use super::*;
+    use attestation_service::gcp_launch_evidence::GcpLaunchEvidenceError as Cause;
+
+    #[test]
+    fn private_diagnostics_share_the_public_denial_code() {
+        for cause in [
+            Cause::VerifierUnavailable,
+            Cause::PolicyUnavailable,
+            Cause::PolicyEvaluationFailed,
+            Cause::PolicyDenied,
+            Cause::PolicyResultTooLarge,
+        ] {
+            let error = HttpError::from(SessionError::Appraisal(cause));
+            assert_eq!(
+                (error.status_code(), error.code()),
+                (StatusCode::FORBIDDEN, "denied")
+            );
+        }
+        for cause in [
+            ResourceError::PolicyUnavailable,
+            ResourceError::PolicyEvaluationFailed,
+            ResourceError::PolicyDenied,
+        ] {
+            let error = HttpError::from(cause);
+            assert_eq!(
+                (error.status_code(), error.code()),
+                (StatusCode::FORBIDDEN, "denied")
+            );
+        }
+    }
 }

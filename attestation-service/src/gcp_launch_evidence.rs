@@ -6,7 +6,7 @@
 //! execution. The session owner separately checks time and key possession.
 //! The GCP profile uses platform boot evidence in place of a generic MRCONFIGID check.
 
-use crate::launch_policy::{evaluate_launch_policy, AsPolicyFacts, PolicyDecision};
+use crate::launch_policy::{evaluate_launch_policy, AsPolicyError, AsPolicyFacts, PolicyDecision};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use execution_proof_contract::{
     gcp_boot_binding::GcpBootBindingV1, gcp_session::GcpLaunchEvidence, VerifiedLaunchGrant,
@@ -17,7 +17,7 @@ use execution_proof_verifier::{
 };
 use kbs_types::{Tee, TeePubKey};
 use key_value_storage::StorageProvider;
-use policy_engine::{rego::Regorus, PolicyEngine};
+use policy_engine::{capture::CaptureError, rego::Regorus, PolicyEngine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha384};
 use std::{fmt, sync::Arc};
@@ -37,6 +37,8 @@ pub enum GcpLaunchEvidenceError {
     VerifierUnavailable,
     VerificationFailed,
     InvalidClaims,
+    PolicyUnavailable,
+    PolicyResultTooLarge,
     PolicyEvaluationFailed,
     PolicyDenied,
     PolicyHashMismatch,
@@ -51,6 +53,8 @@ impl fmt::Display for GcpLaunchEvidenceError {
             Self::VerifierUnavailable => "GCP TDX verifier unavailable",
             Self::VerificationFailed => "GCP launch quote verification failed",
             Self::InvalidClaims => "GCP authenticated quote facts differ",
+            Self::PolicyUnavailable => "GCP launch policy unavailable",
+            Self::PolicyResultTooLarge => "GCP launch policy result exceeds byte limit",
             Self::PolicyEvaluationFailed => "GCP launch policy evaluation failed",
             Self::PolicyDenied => "GCP launch policy did not affirm the quote",
             Self::PolicyHashMismatch => "evaluated GCP policy differs from the grant",
@@ -183,10 +187,14 @@ impl GcpVerifiedLaunchEvidence {
 pub struct AppraisedGcpLaunch {
     evidence: GcpVerifiedLaunchEvidence,
     policy: AsPolicyFacts,
+    policy_snapshot_bytes: usize,
 }
 impl AppraisedGcpLaunch {
     pub fn evidence(&self) -> &GcpVerifiedLaunchEvidence {
         &self.evidence
+    }
+    pub fn policy_snapshot_bytes(&self) -> usize {
+        self.policy_snapshot_bytes
     }
     pub fn policy(&self) -> &AsPolicyFacts {
         &self.policy
@@ -292,14 +300,29 @@ async fn appraise_verified(
     let input = serde_json::to_string(&input).map_err(|_| GcpLaunchEvidenceError::InvalidClaims)?;
     let policy = evaluate_launch_policy(engine, policy_id, &input, reference_data)
         .await
-        .map_err(|_| GcpLaunchEvidenceError::PolicyEvaluationFailed)?;
+        .map_err(|error| match error {
+            AsPolicyError::Capture(CaptureError::PolicyUnavailable) => {
+                GcpLaunchEvidenceError::PolicyUnavailable
+            }
+            _ => GcpLaunchEvidenceError::PolicyEvaluationFailed,
+        })?;
+    let policy_snapshot_bytes = policy
+        .capture()
+        .bounded_snapshot_bytes()
+        .map_err(|_| GcpLaunchEvidenceError::PolicyResultTooLarge)?;
     if policy.capture().policy_commitment().sha384() != evidence.expected.launch_policy_sha384() {
         return Err(GcpLaunchEvidenceError::PolicyHashMismatch);
     }
-    if policy.decision() != PolicyDecision::Accepted {
-        return Err(GcpLaunchEvidenceError::PolicyDenied);
+    match policy.decision() {
+        PolicyDecision::Accepted => {}
+        PolicyDecision::Denied => return Err(GcpLaunchEvidenceError::PolicyDenied),
+        PolicyDecision::Unknown => return Err(GcpLaunchEvidenceError::PolicyEvaluationFailed),
     }
-    Ok(AppraisedGcpLaunch { evidence, policy })
+    Ok(AppraisedGcpLaunch {
+        evidence,
+        policy,
+        policy_snapshot_bytes,
+    })
 }
 
 #[cfg(test)]

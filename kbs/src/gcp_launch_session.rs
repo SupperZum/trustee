@@ -10,7 +10,10 @@
 
 use attestation_service::{
     config::VerifierConfig,
-    gcp_launch_evidence::{appraise_gcp_launch_quote, AppraisedGcpLaunch, ExpectedGcpLaunchQuote},
+    gcp_launch_evidence::{
+        appraise_gcp_launch_quote, AppraisedGcpLaunch, ExpectedGcpLaunchQuote,
+        GcpLaunchEvidenceError,
+    },
 };
 #[cfg(feature = "launch-gcp-credentials")]
 use execution_proof_contract::LaunchBinding;
@@ -26,7 +29,9 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
+use tokio::time::Instant;
 
 pub const MAX_SESSION_EVIDENCE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SESSIONS: usize = 1024;
@@ -46,6 +51,10 @@ pub struct SessionConfig {
 /// The clock is fixed at construction; requests cannot supply their own time.
 pub trait SessionClock: Send + Sync {
     fn now_unix_seconds(&self) -> Result<u64, SessionError>;
+
+    fn now_since_epoch(&self) -> Result<Duration, SessionError> {
+        self.now_unix_seconds().map(Duration::from_secs)
+    }
 }
 
 /// AS inputs with no caller-supplied verification callback.
@@ -101,6 +110,7 @@ pub enum SessionError {
     InvalidPossession,
     Rejected,
     VerificationFailed,
+    Appraisal(GcpLaunchEvidenceError),
     ClockUnavailable,
     ClockOutOfRange,
     ClockRegression,
@@ -121,6 +131,7 @@ impl fmt::Display for SessionError {
             Self::NotYetValid => "launch session grant is not yet valid",
             Self::InvalidPossession => "launch session recorder possession failed",
             Self::Rejected => "launch session rejected",
+            Self::Appraisal(error) => return error.fmt(formatter),
             Self::VerificationFailed => "launch session evidence verification failed",
             Self::ClockUnavailable => "launch session clock unavailable",
             Self::ClockOutOfRange => "launch session clock out of range",
@@ -155,6 +166,7 @@ impl AttemptKey {
 }
 
 struct Submission {
+    appraisal_deadline: Instant,
     evidence: Arc<[u8]>,
     evidence_sha384: String,
     recorder_public_key: [u8; 32],
@@ -531,6 +543,12 @@ impl FreshLaunchSessions {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn session_count(&self) -> usize {
+        self.inner.state.lock().unwrap().entries.len()
+    }
+
+    #[cfg(test)]
     // Negative-only test targets do not use these shared helpers.
     #[allow(dead_code)]
     pub(crate) fn capture_with_test_appraisal(
@@ -661,20 +679,27 @@ impl FreshLaunchSessions {
             Claim::Pending => return Ok(CaptureOutcome::Pending),
             Claim::Historical(appraisal) => return Ok(CaptureOutcome::Historical(appraisal)),
         };
-        let appraisal = appraise_gcp_launch_quote(
-            started.expected.clone(),
-            &started.submission.evidence,
-            backend.verifier_config,
-            backend.storage,
-            backend.engine,
-            &self.inner.config.selected_policy_id,
-            self.inner.config.reference_data.as_deref(),
-        )
-        .await
-        .map_err(|_| SessionError::VerificationFailed)?;
+        let expected = started.expected.clone();
+        let evidence = started.submission.evidence.clone();
+        let engine = backend.engine.clone();
+        let policy_id = self.inner.config.selected_policy_id.clone();
+        let reference_data = self.inner.config.reference_data.clone();
+        let appraisal = async move {
+            appraise_gcp_launch_quote(
+                expected,
+                &evidence,
+                backend.verifier_config,
+                backend.storage,
+                &engine,
+                &policy_id,
+                reference_data.as_deref(),
+            )
+            .await
+        };
         started
             .guard
-            .complete(appraisal, &started.expected, &started.submission)
+            .finish(appraisal, &started.expected, &started.submission)
+            .await
     }
 
     /// Abort invalidates an in-flight revision, including a late AS completion.
@@ -758,11 +783,9 @@ impl FreshLaunchSessions {
         .map_err(|_| SessionError::InvalidPossession)?;
         match &entry.status {
             EntryStatus::Verifying(submission) => {
-                return if submission.matches(evidence, recorder_public_key, signature) {
-                    Ok(Claim::Pending)
-                } else {
-                    Err(SessionError::Conflict)
-                };
+                if !submission.matches(evidence, recorder_public_key, signature) {
+                    return Err(SessionError::Conflict);
+                }
             }
             EntryStatus::Captured {
                 submission,
@@ -777,21 +800,34 @@ impl FreshLaunchSessions {
             EntryStatus::Rejected { .. } => return Err(SessionError::Rejected),
             EntryStatus::Pending => {}
         }
-        let now = self.inner.current_time(&mut state)?;
+        let observed_at = Instant::now();
+        let now = self.inner.current_timestamp(&mut state)?;
         let entry = state
             .entries
             .get_mut(session_id)
             .ok_or(SessionError::StateUnavailable)?;
-        entry
-            .grant
-            .validity()
-            .check_at(now)
-            .map_err(map_grant_error)?;
+        let validity = entry.grant.validity();
+        if let EntryStatus::Verifying(submission) = &entry.status {
+            if Instant::now() >= submission.appraisal_deadline || now.as_secs() >= validity.expires
+            {
+                entry.status = EntryStatus::Rejected {
+                    submission: Some(submission.clone()),
+                };
+                return Err(SessionError::Expired);
+            }
+            validity.check_at(now.as_secs()).map_err(map_grant_error)?;
+            return Ok(Claim::Pending);
+        }
+        validity.check_at(now.as_secs()).map_err(map_grant_error)?;
+        let appraisal_deadline = observed_at
+            .checked_add(Duration::from_secs(validity.expires) - now)
+            .ok_or(SessionError::ClockOutOfRange)?;
         let revision = entry
             .revision
             .checked_add(1)
             .ok_or(SessionError::StateUnavailable)?;
         let submission = Arc::new(Submission {
+            appraisal_deadline,
             evidence: Arc::from(evidence),
             evidence_sha384,
             recorder_public_key: *recorder_public_key,
@@ -820,7 +856,12 @@ impl Inner {
     }
 
     fn current_time(&self, state: &mut State) -> Result<u64, SessionError> {
-        let now = self.clock.now_unix_seconds()?;
+        Ok(self.current_timestamp(state)?.as_secs())
+    }
+
+    fn current_timestamp(&self, state: &mut State) -> Result<Duration, SessionError> {
+        let timestamp = self.clock.now_since_epoch()?;
+        let now = timestamp.as_secs();
         if now > i64::MAX as u64 {
             return Err(SessionError::ClockOutOfRange);
         }
@@ -828,7 +869,7 @@ impl Inner {
             return Err(SessionError::ClockRegression);
         }
         state.last_seen_unix_seconds = Some(now);
-        Ok(now)
+        Ok(timestamp)
     }
 }
 
@@ -855,6 +896,18 @@ pub(crate) struct TestCapture {
 #[cfg(test)]
 #[allow(dead_code)]
 impl TestCapture {
+    pub(crate) async fn finish(
+        mut self,
+        appraisal: impl std::future::Future<Output = Result<AppraisedGcpLaunch, GcpLaunchEvidenceError>>
+            + Send
+            + 'static,
+    ) -> Result<CaptureOutcome, SessionError> {
+        self.started
+            .guard
+            .finish(appraisal, &self.started.expected, &self.started.submission)
+            .await
+    }
+
     pub(crate) fn complete(
         mut self,
         appraisal: AppraisedGcpLaunch,
@@ -873,6 +926,38 @@ struct VerificationGuard {
 }
 
 impl VerificationGuard {
+    async fn finish(
+        &mut self,
+        appraisal: impl std::future::Future<Output = Result<AppraisedGcpLaunch, GcpLaunchEvidenceError>>
+            + Send
+            + 'static,
+        expected: &ExpectedGcpLaunchQuote,
+        submission: &Submission,
+    ) -> Result<CaptureOutcome, SessionError> {
+        // QVL can block inside a single poll. Only the session owner may publish;
+        // dropping it cancels queued or yielding work and discards late results.
+        let runtime = tokio::runtime::Handle::current();
+        let (_cancel_on_drop, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let deadline = submission.appraisal_deadline;
+        let worker = tokio::task::spawn_blocking(move || {
+            runtime.block_on(async move {
+                if Instant::now() >= deadline {
+                    return Err(SessionError::Expired);
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancelled => Err(SessionError::Rejected),
+                    result = appraisal => result.map_err(SessionError::Appraisal),
+                }
+            })
+        });
+        let appraisal = tokio::time::timeout_at(deadline, worker)
+            .await
+            .map_err(|_| SessionError::Expired)?
+            .map_err(|_| SessionError::VerificationFailed)??;
+        self.complete(appraisal, expected, submission)
+    }
+
     fn complete(
         &mut self,
         appraisal: AppraisedGcpLaunch,
@@ -910,16 +995,6 @@ impl VerificationGuard {
         if entry.revision != self.revision || !matches!(entry.status, EntryStatus::Verifying(_)) {
             return Err(SessionError::Conflict);
         }
-        let now = self.inner.current_time(&mut state)?;
-        let entry = state
-            .entries
-            .get_mut(&self.session_id)
-            .ok_or(SessionError::StateUnavailable)?;
-        entry
-            .grant
-            .validity()
-            .check_at(now)
-            .map_err(map_grant_error)?;
         let EntryStatus::Verifying(bound_submission) = &entry.status else {
             return Err(SessionError::Conflict);
         };
@@ -930,9 +1005,23 @@ impl VerificationGuard {
         ) {
             return Err(SessionError::Conflict);
         }
+        let bound_submission = bound_submission.clone();
+        let now = self.inner.current_time(&mut state)?;
+        let entry = state
+            .entries
+            .get_mut(&self.session_id)
+            .ok_or(SessionError::StateUnavailable)?;
+        entry
+            .grant
+            .validity()
+            .check_at(now)
+            .map_err(map_grant_error)?;
+        if Instant::now() >= bound_submission.appraisal_deadline {
+            return Err(SessionError::Expired);
+        }
         let appraisal = Arc::new(appraisal);
         entry.status = EntryStatus::Captured {
-            submission: bound_submission.clone(),
+            submission: bound_submission,
             appraisal: appraisal.clone(),
         };
         self.active = false;

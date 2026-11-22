@@ -13,6 +13,7 @@ pub mod rego;
 pub mod capture;
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[cfg_attr(feature = "evaluation-capture", derive(serde::Serialize))]
 #[serde(default)]
 pub struct EvaluationResult {
     pub eval_rules_result: HashMap<String, Option<Value>>,

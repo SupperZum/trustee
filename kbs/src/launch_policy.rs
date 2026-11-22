@@ -9,7 +9,7 @@
 //! the legacy HTTP path. Captured input/data bytes require controlled disclosure.
 
 use policy_engine::{
-    capture::{CapturedEvaluation, MAX_CAPTURE_OBJECT_BYTES},
+    capture::{CaptureError, CapturedEvaluation, MAX_CAPTURE_OBJECT_BYTES},
     policy::rego::Regorus,
     PolicyEngine,
 };
@@ -88,7 +88,27 @@ pub async fn evaluate_kbs_policy(
     data_json: &str,
     input_json: &str,
 ) -> Result<KbsPolicyFacts, KbsPolicyError> {
-    validate_static_data(data_json)?;
+    evaluate_kbs_policy_detailed(engine, actual_policy_id, data_json, input_json)
+        .await
+        .map_err(|error| match error {
+            KbsEvaluationError::Policy(error) => error,
+            KbsEvaluationError::Unavailable => KbsPolicyError::EvaluationFailed,
+        })
+}
+
+/// Preserve the redacted capture cause for GCP operator diagnostics.
+pub(crate) enum KbsEvaluationError {
+    Unavailable,
+    Policy(KbsPolicyError),
+}
+
+pub(crate) async fn evaluate_kbs_policy_detailed(
+    engine: &PolicyEngine<Regorus>,
+    actual_policy_id: &str,
+    data_json: &str,
+    input_json: &str,
+) -> Result<KbsPolicyFacts, KbsEvaluationError> {
+    validate_static_data(data_json).map_err(KbsEvaluationError::Policy)?;
     let capture = engine
         .evaluate_rego_captured(
             Some(data_json),
@@ -97,12 +117,23 @@ pub async fn evaluate_kbs_policy(
             vec![RESOURCE_ALLOW_RULE],
         )
         .await
-        .map_err(|_| KbsPolicyError::EvaluationFailed)?;
+        .map_err(|error| match error {
+            CaptureError::PolicyUnavailable => KbsEvaluationError::Unavailable,
+            _ => KbsEvaluationError::Policy(KbsPolicyError::EvaluationFailed),
+        })?;
     match capture.result().eval_rules_result.get(RESOURCE_ALLOW_RULE) {
         Some(Some(Value::Bool(true))) => {}
-        Some(Some(Value::Bool(false))) => return Err(KbsPolicyError::Denied),
-        Some(None) | None => return Err(KbsPolicyError::MissingDecision),
-        Some(Some(_)) => return Err(KbsPolicyError::NonBooleanDecision),
+        Some(Some(Value::Bool(false))) => {
+            return Err(KbsEvaluationError::Policy(KbsPolicyError::Denied))
+        }
+        Some(None) | None => {
+            return Err(KbsEvaluationError::Policy(KbsPolicyError::MissingDecision))
+        }
+        Some(Some(_)) => {
+            return Err(KbsEvaluationError::Policy(
+                KbsPolicyError::NonBooleanDecision,
+            ))
+        }
     }
     Ok(KbsPolicyFacts { capture })
 }

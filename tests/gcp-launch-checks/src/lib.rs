@@ -10,13 +10,43 @@ mod kbs_policy;
 pub mod launch_policy {
     pub use super::as_policy::*;
     pub use super::kbs_policy::{evaluate_kbs_policy, KbsPolicyError, KbsPolicyFacts};
+    pub(crate) use super::kbs_policy::{evaluate_kbs_policy_detailed, KbsEvaluationError};
 }
+#[cfg(feature = "launch-gcp-credentials")]
+#[path = "../../../attestation-service/src/gcp_launch_evidence.rs"]
+mod gcp_as;
 #[cfg(feature = "launch-gcp-credentials")]
 #[path = "../../../kbs/src/gcp_launch_credential.rs"]
 pub mod gcp_launch_credential;
 #[cfg(feature = "launch-gcp-credentials")]
-#[path = "../../../attestation-service/src/gcp_launch_evidence.rs"]
-pub mod gcp_launch_evidence;
+pub mod gcp_launch_evidence {
+    pub use super::gcp_as::*;
+
+    #[cfg(test)]
+    pub(crate) const SOFTWARE_POLICY_ID: &str = "software_http_fixture";
+
+    // Only the explicitly selected HTTP fixture substitutes quote verification.
+    // The session, AS policy appraisal, HTTP handler and retry paths use their real sources.
+    #[cfg(test)]
+    pub async fn appraise_gcp_launch_quote(
+        expected: ExpectedGcpLaunchQuote,
+        evidence: &[u8],
+        config: Option<verifier::VerifierConfig>,
+        storage: std::sync::Arc<dyn key_value_storage::StorageProvider>,
+        engine: &policy_engine::PolicyEngine<policy_engine::rego::Regorus>,
+        policy: &str,
+        references: Option<&str>,
+    ) -> Result<AppraisedGcpLaunch, GcpLaunchEvidenceError> {
+        if policy == SOFTWARE_POLICY_ID {
+            return test_support::appraise_software(expected, evidence, engine, policy, references)
+                .await;
+        }
+        super::gcp_as::appraise_gcp_launch_quote(
+            expected, evidence, config, storage, engine, policy, references,
+        )
+        .await
+    }
+}
 #[cfg(feature = "launch-gcp-credentials")]
 #[path = "../../../kbs/src/gcp_launch_http.rs"]
 pub mod gcp_launch_http;
@@ -76,6 +106,13 @@ pub mod prometheus {
             .unwrap()
         });
 }
+
+#[cfg(all(test, feature = "launch-gcp-credentials"))]
+#[path = "../../../../execution-proof-prototype/integration/gcp-trusted-services/src/archive.rs"]
+mod archive;
+#[cfg(all(test, feature = "launch-gcp-credentials"))]
+#[path = "../../../../execution-proof-prototype/integration/gcp-trusted-services/src/archive_http.rs"]
+mod archive_http;
 
 #[cfg(all(test, feature = "launch-gcp-credentials"))]
 mod integration_tests;
