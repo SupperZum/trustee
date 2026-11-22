@@ -115,9 +115,38 @@ pub(crate) mod hardware {
     use key_value_storage::{KvStorageProvider, StorageBackendConfig};
     use std::{os::fd::AsRawFd, path::PathBuf, time::SystemTime};
 
+    #[derive(Debug, PartialEq)]
     pub(crate) enum Failure {
         Invalid(&'static str),
         Unproven(&'static str),
+    }
+
+    pub(super) fn classify_qvl_error(error: anyhow::Error) -> Failure {
+        use crate::intel_dcap::TerminalQuoteResult;
+        use intel_tee_quote_verification_rs::sgx_ql_qv_result_t::*;
+        match error.downcast_ref::<TerminalQuoteResult>().map(|e| e.0) {
+            Some(SGX_QL_QV_RESULT_INVALID_SIGNATURE | SGX_QL_QV_RESULT_REVOKED) => {
+                Failure::Invalid("tdx_quote_rejected")
+            }
+            _ => Failure::Unproven("tdx_verification_failed"),
+        }
+    }
+
+    pub(super) fn check_claims(
+        claim: &serde_json::Value,
+        quote: &execution_proof_verifier::gcp_boot_evidence::PublicQuoteFacts,
+    ) -> Result<(), Failure> {
+        if claim
+            .get("collateral_expiration_status")
+            .and_then(|v| v.as_str())
+            == Some("1")
+        {
+            return Err(Failure::Unproven("tdx_collateral_expired"));
+        }
+        if !normalized_claims_match(claim, quote) {
+            return Err(Failure::Invalid("tdx_authenticated_fact_mismatch"));
+        }
+        Ok(())
     }
 
     pub(super) async fn verify(request: &GcpHardwareRequest) -> Result<GcpHardwareFacts, Failure> {
@@ -220,7 +249,7 @@ pub(crate) mod hardware {
                 &InitDataHash::NotProvided,
             )
             .await
-            .map_err(|_| Failure::Unproven("tdx_verification_failed"))?;
+            .map_err(classify_qvl_error)?;
         drop(collateral);
         let after = SystemTime::now();
         if after
@@ -233,12 +262,10 @@ pub(crate) mod hardware {
         let (claim, class) = claims
             .next()
             .ok_or(Failure::Unproven("tdx_claims_unavailable"))?;
-        if class != "cpu"
-            || claims.next().is_some()
-            || !normalized_claims_match(&claim, &boot.quote)
-        {
+        if class != "cpu" || claims.next().is_some() {
             return Err(Failure::Invalid("tdx_authenticated_fact_mismatch"));
         }
+        check_claims(&claim, &boot.quote)?;
         let q = boot.quote;
         Ok(GcpHardwareFacts {
             quote_sha384: hex::encode(q.quote_sha384),
@@ -280,10 +307,36 @@ mod tests {
     fn backend_unavailable_or_malformed_quote_never_returns_checked() {
         let result = verify_request(&request()).unwrap();
         #[cfg(not(feature = "execution-quote-worker-tdx"))]
-        assert_eq!(result.status, GcpHardwareStatus::Unproven);
+        {
+            assert_eq!(result.status, GcpHardwareStatus::Unproven);
+            assert_eq!(result.reason, "tdx_verifier_unavailable");
+        }
         #[cfg(feature = "execution-quote-worker-tdx")]
         assert_eq!(result.status, GcpHardwareStatus::Invalid);
         assert!(result.facts.is_none());
+    }
+    #[test]
+    #[cfg(feature = "execution-quote-worker-tdx")]
+    fn qvl_failure_preserves_rejection_across_verifier_context() {
+        use crate::intel_dcap::TerminalQuoteResult;
+        use hardware::{classify_qvl_error, Failure};
+        use intel_tee_quote_verification_rs::sgx_ql_qv_result_t::*;
+        for outcome in [SGX_QL_QV_RESULT_INVALID_SIGNATURE, SGX_QL_QV_RESULT_REVOKED] {
+            let error = anyhow::Error::new(TerminalQuoteResult(outcome)).context("TDX Verifier");
+            assert_eq!(
+                classify_qvl_error(error),
+                Failure::Invalid("tdx_quote_rejected")
+            );
+        }
+        for error in [
+            anyhow::anyhow!("backend unavailable"),
+            TerminalQuoteResult(SGX_QL_QV_RESULT_UNSPECIFIED).into(),
+        ] {
+            assert_eq!(
+                classify_qvl_error(error),
+                Failure::Unproven("tdx_verification_failed")
+            );
+        }
     }
     #[test]
     fn normalized_authenticated_claims_must_equal_every_raw_field() {
@@ -309,6 +362,15 @@ mod tests {
             "report_data":hex::encode(facts.report_data),"init_data":hex::encode(facts.mr_config_id),
             "td_attributes":{"debug":false},"tcb_status":"UpToDate","collateral_expiration_status":"0"});
         assert!(normalized_claims_match(&value, &facts));
+        #[cfg(feature = "execution-quote-worker-tdx")]
+        {
+            let mut expired = value.clone();
+            expired["collateral_expiration_status"] = serde_json::json!("1");
+            assert_eq!(
+                hardware::check_claims(&expired, &facts),
+                Err(hardware::Failure::Unproven("tdx_collateral_expired"))
+            );
+        }
         for pointer in [
             "/quote/body/report_data",
             "/report_data",
