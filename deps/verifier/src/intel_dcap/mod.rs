@@ -62,6 +62,10 @@ impl QcnlConfig {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Verification completed with Terminal result: {0:?} ({code:#04x})", code = *.0 as u32)]
+pub(crate) struct TerminalQuoteResult(pub(crate) sgx_ql_qv_result_t);
+
 pub(crate) fn ecdsa_quote_verification(
     quote: &[u8],
     collateral: Option<intel_tee_quote_verification_rs::QuoteCollateral>,
@@ -139,13 +143,7 @@ pub(crate) fn ecdsa_quote_verification(
             )
             .context("Failed to generate custom claims from supplemental data")
         }
-        terminal_result => {
-            bail!(
-                "Verification completed with Terminal result: {:?} ({:#04x})",
-                terminal_result,
-                terminal_result as u32
-            );
-        }
+        terminal_result => Err(TerminalQuoteResult(terminal_result).into()),
     }
 }
 
