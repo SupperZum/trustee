@@ -8,6 +8,11 @@ use key_value_storage::StorageProvider;
 use serde::Deserialize;
 use tracing::debug;
 
+#[cfg(feature = "gcp-snp-verifier")]
+mod cert_chain;
+#[cfg(feature = "gcp-snp-verifier")]
+pub mod gcp_snp;
+
 pub mod sample;
 pub mod sample_device;
 

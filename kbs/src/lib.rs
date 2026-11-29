@@ -33,6 +33,8 @@ pub mod gcp_launch_http;
 pub mod gcp_launch_resource;
 #[cfg(feature = "launch-gcp-credentials")]
 pub mod gcp_launch_session;
+#[cfg(feature = "launch-gcp-credentials")]
+pub mod gcp_snp_key_release;
 #[cfg(feature = "launch-credentials")]
 pub mod launch_credential;
 #[cfg(feature = "launch-http")]

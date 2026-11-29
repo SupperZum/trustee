@@ -400,7 +400,12 @@ fn recipient(context: &CompletedCredentialPolicy) -> Result<(TeePubKey, String),
             .ok_or(CredentialError::Internal)?,
     )
     .map_err(|_| CredentialError::Internal)?;
-    let TeePubKey::RSA { alg, k_mod, k_exp } = &key else {
+    let digest = oaep256_recipient_sha384(&key)?;
+    Ok((key, digest))
+}
+
+pub(crate) fn oaep256_recipient_sha384(key: &TeePubKey) -> Result<String, CredentialError> {
+    let TeePubKey::RSA { alg, k_mod, k_exp } = key else {
         return Err(CredentialError::UnsupportedKey);
     };
     if alg != "RSA-OAEP-256" {
@@ -421,9 +426,8 @@ fn recipient(context: &CompletedCredentialPolicy) -> Result<(TeePubKey, String),
     }
     RsaPublicKey::new(n, BigUint::from_bytes_be(&exponent))
         .map_err(|_| CredentialError::UnsupportedKey)?;
-    let canonical =
-        serde_json_canonicalizer::to_vec(&key).map_err(|_| CredentialError::Internal)?;
-    Ok((key, hash(&canonical)))
+    let canonical = serde_json_canonicalizer::to_vec(key).map_err(|_| CredentialError::Internal)?;
+    Ok(hash(&canonical))
 }
 fn hash(bytes: &[u8]) -> String {
     hex::encode(digest::digest(&digest::SHA384, bytes))

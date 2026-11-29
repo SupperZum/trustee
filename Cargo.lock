@@ -8489,6 +8489,7 @@ dependencies = [
  "csv-rs",
  "ear",
  "eventlog",
+ "execution-proof-contract",
  "execution-proof-verifier",
  "hex",
  "http-cache-reqwest",
