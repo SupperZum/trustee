@@ -8,7 +8,7 @@ use key_value_storage::StorageProvider;
 use serde::Deserialize;
 use tracing::debug;
 
-#[cfg(feature = "gcp-snp-verifier")]
+#[cfg(any(feature = "gcp-snp-verifier", feature = "azure-snp-execution-verifier"))]
 mod cert_chain;
 #[cfg(feature = "gcp-snp-verifier")]
 pub mod gcp_snp;

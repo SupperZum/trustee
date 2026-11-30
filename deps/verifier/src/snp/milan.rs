@@ -3,19 +3,15 @@ use super::{
     get_oid_octets, get_processor_generation, verify_report_tcb, ProcessorGeneration, CERT_CHAINS,
     HW_ID_OID,
 };
-use crate::cert_chain::{verify_chain, AppraisalUnavailable};
+use crate::cert_chain::{verify_amd_crl, verify_chain, AppraisalUnavailable};
 use anyhow::{ensure, Context, Result};
 use execution_proof_contract::gcp_snp::wire::MinimumTcb;
-use openssl::{
-    asn1::Asn1Time,
-    x509::{CrlStatus, X509Crl, X509},
-};
+use openssl::x509::X509;
 use sev::{
     certs::snp::{Certificate, Verifiable},
     firmware::{guest::AttestationReport, host::TcbVersion},
     parser::ByteParser,
 };
-use std::cmp::Ordering;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 fn satisfies(floor: &MinimumTcb, tcb: &TcbVersion) -> bool {
@@ -71,7 +67,7 @@ pub(crate) fn verify(
     let ark = X509::from(&vendor.ark);
     let ask = X509::from(&vendor.ask);
     let vcek = X509::from_der(vcek_der)?;
-    verify_crl(crl_der, time, &ark, &ask).context(AppraisalUnavailable)?;
+    verify_amd_crl(crl_der, time, &ark, &ask).context(AppraisalUnavailable)?;
     verify_chain(&vcek, ask, ark, time).context("AMD VCEK certificate chain")?;
     let (trailing, parsed) = X509Certificate::from_der(vcek_der)?;
     ensure!(
@@ -85,25 +81,4 @@ pub(crate) fn verify(
     verify_report_tcb(&report, cert, ProcessorGeneration::Milan)?;
     ensure!(report.report_id != [0; 32], "missing SNP report ID");
     Ok(report.report_id)
-}
-
-fn verify_crl(crl_der: &[u8], time: i64, ark: &X509, ask: &X509) -> Result<()> {
-    // AMD publishes an ARK-issued CRL for its intermediate signing keys.
-    let crl = X509Crl::from_der(crl_der)?;
-    let ark_key = ark.public_key()?;
-    ensure!(
-        crl.issuer_name().try_cmp(ark.subject_name())? == Ordering::Equal
-            && crl.verify(&ark_key)?,
-        "AMD CRL issuer or signature"
-    );
-    let at = Asn1Time::from_unix(time)?;
-    ensure!(
-        crl.last_update() <= at && crl.next_update().context("AMD CRL expiry missing")? > at,
-        "AMD CRL outside validity"
-    );
-    ensure!(
-        matches!(crl.get_by_cert(ask), CrlStatus::NotRevoked),
-        "AMD ASK revoked"
-    );
-    Ok(())
 }

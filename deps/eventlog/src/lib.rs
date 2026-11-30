@@ -5,7 +5,7 @@
 //
 
 use crate::ccel::tcg_enum::{TcgAlgorithm, TcgEventType};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use scroll::{Pread, LE};
 use serde::{Serialize, Serializer};
@@ -190,6 +190,18 @@ impl TryFrom<Vec<u8>> for CcEventLog {
     type Error = anyhow::Error;
 
     fn try_from(data: Vec<u8>) -> Result<Self> {
+        Self::parse(data, false)
+    }
+}
+
+impl CcEventLog {
+    /// Keep all recorded digests, but use only the quoted SHA-256 bank for
+    /// comparisons between event data and its recorded digest.
+    pub fn parse_with_sha256_event_checks(data: Vec<u8>) -> Result<Self> {
+        Self::parse(data, true)
+    }
+
+    fn parse(data: Vec<u8>, sha256_event_checks: bool) -> Result<Self> {
         let mut index = 0;
         let mut event_log = Vec::new();
         let mut digest_size_map = HashMap::new();
@@ -198,7 +210,8 @@ impl TryFrom<Vec<u8>> for CcEventLog {
 
         while index < data.len() {
             let entry_opt;
-            (entry_opt, index) = parse_eventlog_entry(&data, index, &mut digest_size_map)?;
+            (entry_opt, index) =
+                parse_eventlog_entry(&data, index, &mut digest_size_map, sha256_event_checks)?;
             if let Some(entry) = entry_opt {
                 event_log.push(entry);
             } else if index == 0 {
@@ -255,6 +268,7 @@ fn parse_eventlog_entry(
     data: &[u8],
     mut index: usize,
     digest_size_map: &mut HashMap<TcgAlgorithm, u16>,
+    sha256_event_checks: bool,
 ) -> Result<(Option<EventlogEntry>, usize)> {
     let stop_flag = data
         .gread_with::<u64>(&mut index, LE)
@@ -282,21 +296,26 @@ fn parse_eventlog_entry(
         .gread_with::<u32>(&mut index, LE)
         .map_err(|_| anyhow!("Cannot read event data size"))? as usize;
 
-    if data.len() < event_data_size {
-        bail!(
-            "Data is too short: expected at least {} bytes",
-            event_data_size
-        );
-    }
-
-    let event_data_raw = data[index..(index + event_data_size)].to_vec();
+    let event_data_raw = data
+        .get(index..)
+        .and_then(|remaining| remaining.get(..event_data_size))
+        .context("Out of bounds while reading event data")?
+        .to_vec();
     index += event_data_size;
 
     let event = STANDARD.encode(&event_data_raw);
-    let digest_matches_event = event_type
-        .get_parser()
-        .compare_digests(&event_data_raw, &digests)?;
-    let event_result = event_type.get_parser().parse(event_data_raw)?;
+    let parser = event_type.get_parser();
+    let digest_matches_event = if sha256_event_checks {
+        let sha256_digests: Vec<_> = digests
+            .iter()
+            .filter(|digest| digest.alg == TcgAlgorithm::Sha256)
+            .cloned()
+            .collect();
+        !sha256_digests.is_empty() && parser.compare_digests(&event_data_raw, &sha256_digests)?
+    } else {
+        parser.compare_digests(&event_data_raw, &digests)?
+    };
+    let event_result = parser.parse(event_data_raw)?;
 
     Ok((
         Some(EventlogEntry {
@@ -334,7 +353,9 @@ fn parse_digest_sizes(
         digest_size_map.insert(algorithm, size);
     }
 
-    let vendor_size = data[struct_index] as usize;
+    let vendor_size = *data
+        .get(struct_index)
+        .context("Cannot read vendor information size")? as usize;
     struct_index += vendor_size + 1;
     Ok(struct_index)
 }
@@ -362,7 +383,11 @@ fn parse_digests(
             .ok_or_else(|| anyhow!("Missing digest size for algorithm: {:x}", algo_id))?
             as usize;
 
-        let digest = data[index..index + size].to_vec();
+        let digest = data
+            .get(index..)
+            .and_then(|remaining| remaining.get(..size))
+            .context("Out of bounds while reading event digest")?
+            .to_vec();
         index += size;
 
         digests.push(ElDigest {
@@ -383,6 +408,34 @@ mod tests {
     use rstest::rstest;
     use std::fs;
     use std::str::from_utf8;
+
+    #[test]
+    fn sha256_checks_accept_a_log_entry_with_an_unquoted_sha1_bank() {
+        let payload = b"Calling EFI Application from Boot Option";
+        let mut data = Vec::new();
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&(TcgEventType::EvEfiAction as u32).to_le_bytes());
+        data.extend_from_slice(&2u32.to_le_bytes());
+        data.extend_from_slice(&(TcgAlgorithm::Sha1 as u16).to_le_bytes());
+        data.extend_from_slice(&[0; 20]);
+        data.extend_from_slice(&(TcgAlgorithm::Sha256 as u16).to_le_bytes());
+        let sha256 = data.len();
+        data.extend_from_slice(&Sha256::digest(payload));
+        data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        data.extend_from_slice(payload);
+
+        let mut sizes = HashMap::from([(TcgAlgorithm::Sha1, 20), (TcgAlgorithm::Sha256, 32)]);
+        assert!(parse_eventlog_entry(&data, 0, &mut sizes, false).is_err());
+        let (entry, _) = parse_eventlog_entry(&data, 0, &mut sizes, true).unwrap();
+        let entry = entry.unwrap();
+        assert_eq!(entry.digests.len(), 2);
+        assert!(entry.digest_matches_event);
+        assert!(parse_eventlog_entry(&data[..data.len() - 1], 0, &mut sizes, true).is_err());
+
+        data[sha256] ^= 1;
+        let (entry, _) = parse_eventlog_entry(&data, 0, &mut sizes, true).unwrap();
+        assert!(!entry.unwrap().digest_matches_event);
+    }
 
     #[rstest]
     #[case("./test_data/CCEL_data", "./test_data/CCEL_data_out.json")]

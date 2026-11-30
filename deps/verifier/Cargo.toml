@@ -5,6 +5,7 @@ edition = "2021"
 
 [features]
 default = ["all-verifier"]
+azure-snp-execution-verifier = ["az-snp-vtpm-verifier", "eventlog", "dep:execution-proof-contract", "jsonwebtoken"]
 gcp-snp-verifier = ["snp-verifier", "dep:execution-proof-contract"]
 execution-quote-worker = ["dep:execution-proof-verifier", "dep:tempfile"]
 execution-quote-worker-tdx = ["execution-quote-worker", "tdx-verifier"]
@@ -167,4 +168,10 @@ test = false
 name = "gcp-snp-hardware-verifier"
 path = "src/bin/gcp-snp-hardware-verifier.rs"
 required-features = ["gcp-snp-verifier"]
+test = false
+
+[[bin]]
+name = "azure-snp-bootstrap-verifier"
+path = "src/bin/azure-snp-bootstrap-verifier.rs"
+required-features = ["azure-snp-execution-verifier"]
 test = false

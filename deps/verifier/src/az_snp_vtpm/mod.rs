@@ -4,6 +4,8 @@
 //
 
 pub(crate) mod compat;
+#[cfg(feature = "azure-snp-execution-verifier")]
+pub mod execution;
 
 use self::compat::Evidence;
 use super::{TeeClass, TeeEvidence, TeeEvidenceParsedClaim, Verifier};
