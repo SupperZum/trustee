@@ -1,3 +1,6 @@
+#[cfg(feature = "gcp-snp-verifier")]
+pub(crate) mod milan;
+
 use super::*;
 
 use self::serde::{Deserialize, Serialize};

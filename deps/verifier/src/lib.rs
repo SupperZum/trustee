@@ -8,8 +8,25 @@ use key_value_storage::StorageProvider;
 use serde::Deserialize;
 use tracing::debug;
 
+#[cfg(any(feature = "gcp-snp-verifier", feature = "azure-snp-execution-verifier"))]
+mod cert_chain;
+#[cfg(feature = "gcp-snp-verifier")]
+pub mod gcp_snp;
+
 pub mod sample;
 pub mod sample_device;
+
+#[cfg(feature = "execution-quote-worker")]
+pub mod execution_quote_worker;
+
+#[cfg(feature = "execution-quote-worker")]
+pub mod gcp_execution_quote_worker;
+
+#[cfg(feature = "execution-quote-worker")]
+pub mod gcp_pregrant_worker;
+
+#[cfg(feature = "execution-quote-worker")]
+pub mod gcp_bootstrap_history_worker;
 
 #[cfg(feature = "az-snp-vtpm-verifier")]
 pub mod az_snp_vtpm;
